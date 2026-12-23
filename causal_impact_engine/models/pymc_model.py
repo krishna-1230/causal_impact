@@ -1,505 +1,276 @@
 """
-PyMC-based implementation of Bayesian structural time series for causal inference.
+Bayesian structural time-series model sampled with PyMC.
+
+    y_t = trend_t + weekly_t + beta * x_t + level_t + noise_t
+    level_t = level_{t-1} + Normal(0, tau)
+    noise_t = phi * noise_{t-1} + innovation,  stationary sd sigma
+
+Every Gaussian quantity (trend, weekly pattern, coefficients, level walk) is
+integrated out analytically:
+
+    y ~ Normal(0, F V F' + tau^2 W + sigma^2 R(phi)),  W[i, j] = min(i, j),
+    R[i, j] = phi^|i - j|
+
+phi is summed out over a grid, so NUTS only explores the two scales: quick, and
+no funnel to get stuck in. The forecast conditions the same Gaussian on the
+pre-period, once per posterior draw.
 """
-from typing import Dict, List, Optional, Tuple, Union
+import warnings
+from functools import lru_cache
+from typing import Dict
 
 import arviz as az
-import matplotlib.pyplot as plt
 import numpy as np
-import pandas as pd
+import nutpie
 import pymc as pm
-import seaborn as sns
-from scipy import stats
+import pytensor.tensor as pt
+from pytensor.gradient import grad_undefined
+from pytensor.graph.basic import Apply
+from pytensor.graph.op import Op
+from scipy import linalg, stats
+from scipy.special import logsumexp
 
 from causal_impact_engine.models.base_model import BaseCausalModel
+
+RHAT_LIMIT = 1.01
+ESS_MINIMUM = 400
+JITTER = 1e-8
+# Prior scale of the daily level innovation, in pre-period standard deviations.
+TAU_PRIOR = 0.1
+# Noise autocorrelation values summed over, with equal prior weight.
+PHI_GRID = np.array([0.0, 0.2, 0.4, 0.55, 0.68, 0.78, 0.86, 0.92, 0.97])
+
+
+def _ar_correlation(positions_a, positions_b, phi: float) -> np.ndarray:
+    return phi ** np.abs(np.subtract.outer(positions_a, positions_b))
+
+
+def _decompose(walk: np.ndarray, features: np.ndarray, y: np.ndarray) -> Dict:
+    """
+    For each phi find V with V' R V = I and V' W V = diag(d). Then
+    (tau^2 W + sigma^2 R)^-1 = V diag(1 / (tau^2 d + sigma^2)) V'.
+    """
+    positions = np.arange(len(y))
+    d, g, z, log_det_r = [], [], [], []
+    for phi in PHI_GRID:
+        correlation = _ar_correlation(positions, positions, phi)
+        eigenvalues, vectors = linalg.eigh(walk, correlation)
+        d.append(np.clip(eigenvalues, 0, None))
+        g.append(vectors.T @ features)
+        z.append(vectors.T @ y)
+        log_det_r.append((len(y) - 1) * np.log1p(-(phi**2)))
+    return {
+        "walk_eigenvalues": np.array(d),
+        "rotated_features": np.array(g),
+        "rotated_y": np.array(z),
+        "log_det_correlation": np.array(log_det_r),
+    }
+
+
+def _log_likelihood(sigma, tau, d, g, z, log_det_r):
+    """
+    Log likelihood summed over the phi grid, its gradient and the phi weights.
+
+    The rotation from _decompose and the Woodbury identity leave one solve of
+    the size of the fixed effects per phi, instead of an n x n factorisation.
+    """
+    noise = tau**2 * d + sigma**2 + JITTER                      # (phi, n)
+    weighted = g / noise[..., None]                             # (phi, n, k)
+    small = np.eye(g.shape[2]) + g.transpose(0, 2, 1) @ weighted
+    chol = np.linalg.cholesky(small)
+    half = np.linalg.inv(chol) @ weighted.transpose(0, 2, 1)    # (phi, k, n)
+    projected = (half @ z[..., None])[..., 0]
+    log_det = log_det_r + np.log(noise).sum(1) + 2 * np.log(np.diagonal(chol, axis1=1, axis2=2)).sum(1)
+    quadratic = (z**2 / noise).sum(1) - (projected**2).sum(1)
+    each = -0.5 * (log_det + quadratic)
+
+    total = logsumexp(each)
+    weights = np.exp(each - total)
+    alpha = z / noise - (projected[:, None, :] @ half)[:, 0, :]   # K^-1 y
+    d_noise = -0.5 * (1 / noise - (half**2).sum(1) - alpha**2)
+    d_sigma = weights @ (d_noise.sum(1) * 2 * sigma)
+    d_tau = weights @ ((d_noise * d).sum(1) * 2 * tau)
+    return total, d_sigma, d_tau, weights
+
+
+class _MarginalLikelihood(Op):
+    """PyTensor wrapper so PyMC can use the likelihood and gradient above."""
+
+    def make_node(self, *inputs):
+        inputs = [pt.as_tensor_variable(value) for value in inputs]
+        outputs = [pt.dscalar(), pt.dscalar(), pt.dscalar(), pt.dvector()]
+        return Apply(self, inputs, outputs)
+
+    def perform(self, node, inputs, output_storage):
+        for slot, value in zip(output_storage, _log_likelihood(*inputs)):
+            slot[0] = np.asarray(value, dtype=np.float64)
+
+    def grad(self, inputs, output_grads):
+        _, d_sigma, d_tau, _ = self(*inputs)
+        outer = output_grads[0]
+        data_grads = [grad_undefined(self, i, inputs[i]) for i in range(2, len(inputs))]
+        return [outer * d_sigma, outer * d_tau] + data_grads
+
+
+@lru_cache(maxsize=1)
+def _compiled_model():
+    """Compile once per process; the data is swapped in for each fit."""
+    with pm.Model() as model:
+        d = pm.Data("walk_eigenvalues", np.ones((len(PHI_GRID), 3)))
+        g = pm.Data("rotated_features", np.ones((len(PHI_GRID), 3, 2)))
+        z = pm.Data("rotated_y", np.zeros((len(PHI_GRID), 3)))
+        log_det_r = pm.Data("log_det_correlation", np.zeros(len(PHI_GRID)))
+        sigma = pm.HalfNormal("sigma", 1.0)
+        tau = pm.HalfNormal("tau", TAU_PRIOR)
+        total, _, _, weights = _MarginalLikelihood()(sigma, tau, d, g, z, log_det_r)
+        pm.Potential("likelihood", total)
+        # Posterior weight of each phi given this draw of the scales.
+        pm.Deterministic("phi_probability", weights)
+    with warnings.catch_warnings():
+        # Expected: the likelihood above runs as NumPy inside the compiled sampler.
+        warnings.filterwarnings("ignore", message="Numba will use object mode")
+        # numba backend: no C compiler needed on Windows or Linux.
+        return nutpie.compile_pymc_model(model, backend="numba")
 
 
 class PyMCCausalModel(BaseCausalModel):
     """
-    Causal inference model using PyMC for Bayesian structural time series.
-    
-    This model implements a custom Bayesian approach to causal inference
-    using PyMC's probabilistic programming capabilities. It provides more
-    flexibility than the CausalImpact package but requires more careful
-    model specification.
+    model_args: num_samples (draws per chain, 750), tune (500), chains (4),
+    cores (chains run at once, 1). A fit that fails its checks is re-sampled
+    once with four times the draws.
     """
 
-    def __init__(
-        self,
-        data: pd.DataFrame,
-        pre_period: List[str],
-        post_period: List[str],
-        target_col: str = "y",
-        date_col: str = "date",
-        covariates: Optional[List[str]] = None,
-        model_args: Optional[Dict] = None,
-    ):
-        """
-        Initialize the PyMC causal model.
-        
-        Args:
-            data: DataFrame containing time series data
-            pre_period: List of two dates defining pre-intervention period [start, end]
-            post_period: List of two dates defining post-intervention period [start, end]
-            target_col: Column name of the target variable
-            date_col: Column name of the date variable
-            covariates: List of column names to use as covariates/controls
-            model_args: Additional model-specific arguments
-                - num_samples: Number of MCMC samples (default: 2000)
-                - chains: Number of MCMC chains (default: 4)
-                - tune: Number of tuning steps (default: 1000)
-                - seasonal_period: Period for seasonality component (default: None)
-                - include_trend: Whether to include trend component (default: True)
-                - standardize: Whether to standardize variables (default: True)
-        """
-        super().__init__(data, pre_period, post_period, target_col, date_col, covariates, model_args)
-        
-        # Set default model arguments if not provided
-        self._set_default_args()
-        
-        # Prepare data for PyMC
-        self._prepare_data()
-        
-    def _set_default_args(self) -> None:
-        """Set default model arguments if not provided."""
-        defaults = {
-            "num_samples": 2000,
-            "chains": 4,
-            "tune": 1000,
-            "seasonal_period": None,
-            "include_trend": True,
-            "standardize": True
-        }
-        
-        for key, value in defaults.items():
-            if key not in self.model_args:
-                self.model_args[key] = value
-    
-    def _prepare_data(self) -> None:
-        """Prepare the data for PyMC modeling."""
-        # Set date as index
-        self.formatted_data = self.data.copy()
-        self.formatted_data = self.formatted_data.set_index(self.date_col)
-        
-        # Convert pre_period and post_period to datetime
-        self.pre_period_dt = [pd.to_datetime(date) for date in self.pre_period]
-        self.post_period_dt = [pd.to_datetime(date) for date in self.post_period]
-        
-        # Create intervention indicator
-        self.formatted_data["intervention"] = 0
-        intervention_start = self.post_period_dt[0]
-        self.formatted_data.loc[self.formatted_data.index >= intervention_start, "intervention"] = 1
-        
-        # Create time index
-        self.formatted_data["time_idx"] = np.arange(len(self.formatted_data))
-        
-        # Split data into pre and post periods
-        self.pre_data = self.formatted_data[
-            (self.formatted_data.index >= self.pre_period_dt[0]) & 
-            (self.formatted_data.index <= self.pre_period_dt[1])
-        ]
-        self.post_data = self.formatted_data[
-            (self.formatted_data.index >= self.post_period_dt[0]) & 
-            (self.formatted_data.index <= self.post_period_dt[1])
-        ]
-        
-        # Standardize variables if requested
-        if self.model_args["standardize"]:
-            # Calculate mean and std from pre-intervention period
-            self.target_mean = self.pre_data[self.target_col].mean()
-            self.target_std = self.pre_data[self.target_col].std()
-            
-            # Standardize target
-            self.formatted_data[f"{self.target_col}_scaled"] = (
-                (self.formatted_data[self.target_col] - self.target_mean) / self.target_std
+    name = "pymc"
+
+    def _design(self, x: np.ndarray):
+        """Fixed-effect columns and their prior standard deviations."""
+        length = len(self.series)
+        t = (np.arange(length) - self.n_pre / 2) / self.n_pre
+        columns, scales = [np.ones(length), t], [1.0, 1.0]
+        period = self.model_args["seasonal_period"]
+        if period:
+            day = np.arange(length) % period
+            for k in range(period):
+                columns.append((day == k) - 1.0 / period)
+                scales.append(0.5)
+        for j in range(len(self.covariates)):
+            columns.append(x[:, j])
+            scales.append(1.0)
+        return np.column_stack(columns), np.array(scales)
+
+    def _fit_forecast(self) -> Dict:
+        y_pre, x = self._standardised()
+        n, rows = self.n_pre, self.post_positions
+        features, scales = self._design(x)
+        scaled = features * scales
+        linear = scaled @ scaled.T
+        position = np.arange(len(self.series), dtype=float)
+        walk = np.minimum.outer(position, position)
+
+        settings = {"num_samples": 750, "tune": 500, "chains": 4, "cores": 1}
+        settings.update(self.model_args)
+        compiled = _compiled_model().with_data(**_decompose(walk[:n, :n], scaled[:n], y_pre))
+
+        def sample(draws, tune):
+            trace = nutpie.sample(
+                compiled,
+                draws=draws,
+                tune=tune,
+                chains=settings["chains"],
+                cores=settings["cores"],
+                seed=settings["seed"],
+                target_accept=0.95,
+                progress_bar=False,
             )
-            
-            # Standardize covariates
-            self.covariate_means = {}
-            self.covariate_stds = {}
-            for cov in self.covariates:
-                self.covariate_means[cov] = self.pre_data[cov].mean()
-                self.covariate_stds[cov] = self.pre_data[cov].std()
-                
-                self.formatted_data[f"{cov}_scaled"] = (
-                    (self.formatted_data[cov] - self.covariate_means[cov]) / self.covariate_stds[cov]
-                )
-            
-            # Update column names for scaled data
-            self.target_col_model = f"{self.target_col}_scaled"
-            self.covariates_model = [f"{cov}_scaled" for cov in self.covariates]
-        else:
-            self.target_col_model = self.target_col
-            self.covariates_model = self.covariates
-    
-    def fit(self) -> None:
-        """Fit the PyMC causal impact model."""
-        # Create PyMC model
-        with pm.Model() as self.model:
-            # Time indices
-            time = self.formatted_data["time_idx"].values
-            intervention = self.formatted_data["intervention"].values
-            
-            # Data arrays
-            y_observed = self.formatted_data[self.target_col_model].values
-            
-            # Trend component
-            if self.model_args["include_trend"]:
-                trend_sigma = pm.HalfCauchy("trend_sigma", beta=0.1)
-                trend = pm.GaussianRandomWalk(
-                    "trend", 
-                    sigma=trend_sigma, 
-                    shape=len(time)
-                )
-            else:
-                trend = 0
-            
-            # Seasonal component (if requested)
-            if self.model_args["seasonal_period"] is not None:
-                period = self.model_args["seasonal_period"]
-                seasonal_sigma = pm.HalfCauchy("seasonal_sigma", beta=0.1)
-                seasonal = pm.MvNormal(
-                    "seasonal",
-                    mu=0,
-                    cov=seasonal_sigma * np.eye(period),
-                    shape=(len(time) // period + 1, period)
-                )
-                seasonal_component = seasonal[time // period, time % period]
-            else:
-                seasonal_component = 0
-            
-            # Regression component for covariates
-            if self.covariates:
-                X = np.column_stack([self.formatted_data[cov].values for cov in self.covariates_model])
-                beta = pm.Normal("beta", mu=0, sigma=1, shape=len(self.covariates))
-                regression = pm.math.dot(X, beta)
-            else:
-                regression = 0
-            
-            # Intervention effect
-            impact = pm.Normal("impact", mu=0, sigma=1)
-            intervention_effect = impact * intervention
-            
-            # Observation noise
-            sigma = pm.HalfCauchy("sigma", beta=1)
-            
-            # Expected value
-            mu = trend + seasonal_component + regression + intervention_effect
-            
-            # Likelihood
-            y = pm.Normal("y", mu=mu, sigma=sigma, observed=y_observed)
-            
-            # Sample from posterior
-            self.trace = pm.sample(
-                draws=self.model_args["num_samples"],
-                chains=self.model_args["chains"],
-                tune=self.model_args["tune"],
-                return_inferencedata=True
-            )
-    
-    def predict(self) -> pd.DataFrame:
-        """
-        Generate counterfactual predictions.
-        
-        Returns:
-            DataFrame with actual values, counterfactual predictions, and credible intervals
-        """
-        if self.trace is None:
-            raise ValueError("Model has not been fit yet. Call run_inference() first.")
-        
-        # Extract posterior samples
-        impact_samples = self.trace.posterior["impact"].values.flatten()
-        
-        # Create counterfactual predictions (without intervention)
-        counterfactual = self.formatted_data.copy()
-        
-        # Calculate counterfactual values
-        counterfactual["prediction"] = counterfactual[self.target_col]
-        counterfactual.loc[counterfactual["intervention"] == 1, "prediction"] -= np.mean(impact_samples)
-        
-        # Calculate point-wise effect
-        counterfactual["effect"] = 0
-        counterfactual.loc[counterfactual["intervention"] == 1, "effect"] = (
-            counterfactual.loc[counterfactual["intervention"] == 1, self.target_col] - 
-            counterfactual.loc[counterfactual["intervention"] == 1, "prediction"]
+            return trace, self._diagnose(trace)
+
+        trace, diagnostics = sample(settings["num_samples"], settings["tune"])
+        if not diagnostics["converged"]:
+            # Most failures are a little short of effective samples, so one
+            # longer run is tried before giving up. It is checked the same way.
+            trace, diagnostics = sample(4 * settings["num_samples"], 2 * settings["tune"])
+            diagnostics["values"]["resampled"] = True
+        self.trace = trace
+
+        sigma_draws = trace.posterior["sigma"].values.ravel()
+        tau_draws = trace.posterior["tau"].values.ravel()
+        weights = trace.posterior["phi_probability"].values.reshape(len(sigma_draws), -1)
+        keep = np.linspace(0, len(sigma_draws) - 1, min(1000, len(sigma_draws))).astype(int)
+        sigma_draws, tau_draws, weights = sigma_draws[keep], tau_draws[keep], weights[keep]
+
+        rng = np.random.default_rng(settings["seed"])
+        phi_draws = np.array([rng.choice(PHI_GRID, p=w / w.sum()) for w in weights])
+        positions = np.arange(len(self.series))
+        h = len(rows)
+        means = np.empty((len(keep), h))
+        paths = np.empty((len(keep), h))
+        total_mean, total_sd = np.empty(len(keep)), np.empty(len(keep))
+        blocks = np.ix_(rows, range(n)), np.ix_(rows, rows)
+        for i, (sigma, tau, phi) in enumerate(zip(sigma_draws, tau_draws, phi_draws)):
+            cov = linear + tau**2 * walk + sigma**2 * _ar_correlation(positions, positions, phi)
+            cov_oo = cov[:n, :n] + JITTER * np.eye(n)
+            cov_po = cov[blocks[0]]
+            cov_pp = cov[blocks[1]] + JITTER * np.eye(h)
+            chol = linalg.cholesky(cov_oo, lower=True)
+            a = linalg.solve_triangular(chol, cov_po.T, lower=True)
+            b = linalg.solve_triangular(chol, y_pre, lower=True)
+            means[i] = a.T @ b
+            post_cov = cov_pp - a.T @ a
+            post_chol = linalg.cholesky(post_cov, lower=True)
+            paths[i] = means[i] + post_chol @ rng.standard_normal(h)
+            total_mean[i] = means[i].sum()
+            total_sd[i] = np.sqrt(post_cov.sum())
+
+        running = np.cumsum(paths, axis=1)
+        mean = means.mean(axis=0)
+
+        # One-step predictions at the typical parameter values, for the
+        # pre-period fit line and the residual check.
+        sigma_mid, tau_mid, phi_mid = (np.median(v) for v in (sigma_draws, tau_draws, phi_draws))
+        cov_mid = (
+            linear[:n, :n] + tau_mid**2 * walk[:n, :n]
+            + sigma_mid**2 * _ar_correlation(positions[:n], positions[:n], phi_mid) + JITTER * np.eye(n)
         )
-        
-        # Calculate credible intervals for the counterfactual
-        impact_lower = np.percentile(impact_samples, 2.5)
-        impact_upper = np.percentile(impact_samples, 97.5)
-        
-        counterfactual["prediction_lower"] = counterfactual["prediction"]
-        counterfactual["prediction_upper"] = counterfactual["prediction"]
-        
-        # Add credible intervals for the post-intervention period
-        counterfactual.loc[counterfactual["intervention"] == 1, "prediction_lower"] = (
-            counterfactual.loc[counterfactual["intervention"] == 1, self.target_col] - impact_upper
-        )
-        counterfactual.loc[counterfactual["intervention"] == 1, "prediction_upper"] = (
-            counterfactual.loc[counterfactual["intervention"] == 1, self.target_col] - impact_lower
-        )
-        
-        # Store predictions
-        self.predictions = counterfactual
-        
-        return counterfactual
-    
-    def run_inference(self) -> "PyMCCausalModel":
-        """
-        Run the full causal inference pipeline.
-        
-        Returns:
-            Self for method chaining
-        """
-        # Fit the model
-        self.fit()
-        
-        # Generate predictions
-        self.predict()
-        
-        # Extract results
-        self._extract_results()
-        
-        return self
-    
-    def _extract_results(self) -> None:
-        """Extract and format results from the PyMC model."""
-        if self.trace is None:
-            raise ValueError("Model has not been fit yet. Call run_inference() first.")
-        
-        # Extract impact samples
-        impact_samples = self.trace.posterior["impact"].values.flatten()
-        
-        # Calculate summary statistics
-        mean_effect = np.mean(impact_samples)
-        if self.model_args["standardize"]:
-            # Convert back to original scale
-            mean_effect = mean_effect * self.target_std
-            
-        # Calculate credible intervals
-        ci_lower = np.percentile(impact_samples, 2.5)
-        ci_upper = np.percentile(impact_samples, 97.5)
-        
-        if self.model_args["standardize"]:
-            ci_lower = ci_lower * self.target_std
-            ci_upper = ci_upper * self.target_std
-            
-        # Calculate cumulative effect
-        post_intervention = self.formatted_data[self.formatted_data["intervention"] == 1]
-        n_post = len(post_intervention)
-        cumulative_effect = mean_effect * n_post
-        
-        # Calculate relative effect
-        pre_intervention = self.formatted_data[self.formatted_data["intervention"] == 0]
-        pre_mean = pre_intervention[self.target_col].mean()
-        relative_effect = mean_effect / pre_mean
-        
-        # Calculate posterior probability
-        posterior_probability = np.mean(impact_samples > 0)
-        p_value = min(posterior_probability, 1 - posterior_probability) * 2
-        
-        # Store results
-        self.results = {
-            "mean_effect": mean_effect,
-            "effect_lower": ci_lower,
-            "effect_upper": ci_upper,
-            "cumulative_effect": cumulative_effect,
-            "cumulative_effect_lower": ci_lower * n_post,
-            "cumulative_effect_upper": ci_upper * n_post,
-            "relative_effect": relative_effect,
-            "relative_effect_lower": ci_lower / pre_mean,
-            "relative_effect_upper": ci_upper / pre_mean,
-            "posterior_probability": posterior_probability,
-            "p_value": p_value,
-            "impact_samples": impact_samples
-        }
-    
-    def get_summary(self) -> Dict:
-        """
-        Return a summary of the causal impact results.
-        
-        Returns:
-            Dictionary containing summary statistics
-        """
-        if self.results is None:
-            raise ValueError("Model has not been run yet. Call run_inference() first.")
-            
-        # Generate textual report
-        report = self._generate_report()
-            
+        chol_mid = linalg.cholesky(cov_mid, lower=True)
+        innovations = linalg.solve_triangular(chol_mid, y_pre, lower=True)
+        fitted = y_pre - innovations * np.diag(chol_mid)
+        burn = features.shape[1]
+        fitted[:burn] = np.nan
+
         return {
-            "average_effect": self.results["mean_effect"],
-            "average_effect_lower": self.results["effect_lower"],
-            "average_effect_upper": self.results["effect_upper"],
-            "cumulative_effect": self.results["cumulative_effect"],
-            "cumulative_effect_lower": self.results["cumulative_effect_lower"],
-            "cumulative_effect_upper": self.results["cumulative_effect_upper"],
-            "relative_effect": self.results["relative_effect"],
-            "relative_effect_lower": self.results["relative_effect_lower"],
-            "relative_effect_upper": self.results["relative_effect_upper"],
-            "posterior_probability": self.results["posterior_probability"],
-            "p_value": self.results["p_value"],
-            "is_significant": self.results["p_value"] < 0.05,
-            "report": report
+            "fitted": fitted,
+            "mean": mean,
+            "lower": np.quantile(paths, 0.025, axis=0),
+            "upper": np.quantile(paths, 0.975, axis=0),
+            "cum_mean": np.cumsum(mean),
+            "cum_lower": np.quantile(running, 0.025, axis=0),
+            "cum_upper": np.quantile(running, 0.975, axis=0),
+            # Averaging the exact normal CDF over draws is less noisy than counting samples.
+            "prob_below": lambda total: float(np.mean(stats.norm.cdf(total, total_mean, total_sd))),
+            "innovations": innovations[burn:],
+            "diagnostics": diagnostics,
         }
-    
-    def _generate_report(self) -> str:
-        """Generate a textual report of the causal impact analysis."""
-        if self.results is None:
-            raise ValueError("Model has not been run yet. Call run_inference() first.")
-            
-        # Format numbers for report
-        rel_effect = self.results["relative_effect"] * 100
-        prob = self.results["posterior_probability"] * 100
-        
-        # Determine the direction of the effect
-        if rel_effect > 0:
-            direction = "positive"
-            verb = "increased"
-        else:
-            direction = "negative"
-            verb = "decreased"
-            
-        # Format confidence interval
-        ci_lower = self.results["relative_effect_lower"] * 100
-        ci_upper = self.results["relative_effect_upper"] * 100
-        
-        # Generate report
-        report = (
-            f"Causal Impact Analysis Report\n"
-            f"==============================\n\n"
-            f"During the post-intervention period, the response variable {verb} by "
-            f"{abs(rel_effect):.1f}% ({ci_lower:.1f}% to {ci_upper:.1f}%).\n\n"
-            f"The probability of observing this effect by chance is p = {self.results['p_value']:.3f}. "
-            f"This means that the causal effect can be considered statistically "
-        )
-        
-        if self.results["p_value"] < 0.05:
-            report += "significant.\n\n"
-        else:
-            report += "insignificant.\n\n"
-            
-        report += (
-            f"The probability that the effect is {direction} is {prob:.1f}%.\n\n"
-            f"Posterior inference was done using PyMC with {self.model_args['num_samples']} MCMC samples "
-            f"and {self.model_args['chains']} chains.\n"
-        )
-        
-        return report
-    
-    def plot_results(self, figsize: Tuple[int, int] = (15, 12)) -> plt.Figure:
-        """
-        Plot the results of the causal impact analysis.
-        
-        Args:
-            figsize: Figure size as (width, height) tuple
-            
-        Returns:
-            Matplotlib figure object
-        """
-        if self.results is None or self.predictions is None:
-            raise ValueError("Model has not been run yet. Call run_inference() first.")
-            
-        # Create figure
-        fig, axes = plt.subplots(3, 1, figsize=figsize, sharex=True)
-        
-        # Plot original and counterfactual
-        ax1 = axes[0]
-        self.predictions.plot(y=self.target_col, ax=ax1, label="Observed")
-        self.predictions.plot(y="prediction", ax=ax1, label="Counterfactual", linestyle="--")
-        ax1.fill_between(
-            self.predictions.index,
-            self.predictions["prediction_lower"],
-            self.predictions["prediction_upper"],
-            alpha=0.2,
-            color="g"
-        )
-        
-        # Add intervention line
-        intervention_start = self.post_period_dt[0]
-        ax1.axvline(intervention_start, color="r", linestyle="--", label="Intervention")
-        ax1.set_title("Actual vs Counterfactual")
-        ax1.set_ylabel(self.target_col)
-        ax1.legend()
-        
-        # Plot pointwise effects
-        ax2 = axes[1]
-        self.predictions.plot(y="effect", ax=ax2)
-        ax2.axhline(y=0, color="k", linestyle="-", alpha=0.2)
-        ax2.axvline(intervention_start, color="r", linestyle="--")
-        ax2.set_title("Pointwise Effects")
-        ax2.set_ylabel("Effect")
-        
-        # Plot cumulative effects
-        ax3 = axes[2]
-        cumulative = self.predictions["effect"].cumsum()
-        cumulative.plot(ax=ax3)
-        ax3.axhline(y=0, color="k", linestyle="-", alpha=0.2)
-        ax3.axvline(intervention_start, color="r", linestyle="--")
-        ax3.set_title("Cumulative Effect")
-        ax3.set_ylabel("Cumulative Effect")
-        ax3.set_xlabel("")
-        
-        # Add a title with summary information
-        effect = self.results["relative_effect"] * 100
-        prob = self.results["posterior_probability"] * 100
-        plt.suptitle(
-            f"Causal Impact Analysis (PyMC)\n"
-            f"Relative Effect: {effect:.1f}% ({self.results['p_value']:.3f})\n"
-            f"Posterior Probability: {prob:.1f}%",
-            fontsize=16
-        )
-        
-        plt.tight_layout()
-        return fig
-    
-    def plot_posterior(self, figsize: Tuple[int, int] = (10, 6)) -> plt.Figure:
-        """
-        Plot the posterior distribution of the intervention effect.
-        
-        Args:
-            figsize: Figure size as (width, height) tuple
-            
-        Returns:
-            Matplotlib figure object
-        """
-        if self.results is None:
-            raise ValueError("Model has not been run yet. Call run_inference() first.")
-            
-        # Create figure
-        fig, ax = plt.subplots(figsize=figsize)
-        
-        # Plot posterior distribution
-        impact_samples = self.results["impact_samples"]
-        if self.model_args["standardize"]:
-            impact_samples = impact_samples * self.target_std
-            
-        sns.histplot(impact_samples, kde=True, ax=ax)
-        
-        # Add vertical lines for mean and CI
-        ax.axvline(self.results["mean_effect"], color="r", linestyle="-", label="Mean")
-        ax.axvline(self.results["effect_lower"], color="r", linestyle="--", label="95% CI")
-        ax.axvline(self.results["effect_upper"], color="r", linestyle="--")
-        
-        # Add zero line
-        ax.axvline(0, color="k", linestyle="-", alpha=0.2, label="No Effect")
-        
-        # Set labels and title
-        ax.set_xlabel("Effect Size")
-        ax.set_ylabel("Density")
-        ax.set_title(f"Posterior Distribution of Causal Effect\nP(effect > 0) = {self.results['posterior_probability']:.3f}")
-        ax.legend()
-        
-        return fig
-    
-    def get_formatted_report(self) -> str:
-        """
-        Get a formatted text report of the causal impact analysis.
-        
-        Returns:
-            Formatted report as string
-        """
-        if self.results is None:
-            raise ValueError("Model has not been run yet. Call run_inference() first.")
-            
-        return self._generate_report() 
+
+    @staticmethod
+    def _diagnose(trace) -> Dict:
+        names = ["sigma", "tau"]
+        rhat = az.rhat(trace, var_names=names)
+        bulk = az.ess(trace, var_names=names, method="bulk")
+        tail = az.ess(trace, var_names=names, method="tail")
+        values = {
+            "max_rhat": float(max(rhat[v] for v in names)),
+            "min_ess_bulk": float(min(bulk[v] for v in names)),
+            "min_ess_tail": float(min(tail[v] for v in names)),
+            "divergences": int(trace.sample_stats["diverging"].sum()),
+        }
+        problems = []
+        if not values["max_rhat"] <= RHAT_LIMIT:
+            problems.append(f"r-hat is {values['max_rhat']:.3f} (limit {RHAT_LIMIT}): the chains disagree.")
+        if min(values["min_ess_bulk"], values["min_ess_tail"]) < ESS_MINIMUM:
+            problems.append(
+                f"Effective sample size is {min(values['min_ess_bulk'], values['min_ess_tail']):.0f} "
+                f"(minimum {ESS_MINIMUM}): draw more samples."
+            )
+        if values["divergences"]:
+            problems.append(f"The sampler had {values['divergences']} divergent transitions.")
+        return {"converged": not problems, "warnings": problems, "values": values}

@@ -1,166 +1,161 @@
 # Causal Impact Engine
 
-A sophisticated tool for analyzing the causal impact of marketing campaigns and interventions on business metrics using Bayesian structural time series models.
+Did the marketing campaign actually work? Give it a sales series and the date the campaign started. It
+forecasts what sales would have been without the campaign, compares that with what happened, and answers
+with one of: probably worked, probably did not, or the data cannot tell, with a 95% interval.
 
-[![Python Version](https://img.shields.io/badge/python-3.8%2B-blue)](https://www.python.org/downloads/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+## How it works
 
-## Overview
+1. Check the data: evenly spaced unique dates, no gaps or missing values, at least 28 observations before
+   the campaign.
+2. Fit on the pre-campaign period only: trend, weekly pattern, covariates you choose.
+3. Forecast the campaign period (the counterfactual).
+4. Subtract it from the observed values, per day and cumulatively.
+5. Turn the interval into an answer. "Did not work" means a lift as large as the one you care about
+   (default 5%) is outside the interval.
 
-The Causal Impact Engine provides a robust framework for determining the true causal effect of marketing campaigns, website redesigns, pricing changes, or any other business intervention. Using Bayesian structural time series models, it goes beyond correlation to establish causation by:
+Both models use the same structure:
 
-1. Building a counterfactual model of what would have happened without the intervention
-2. Comparing observed data against this counterfactual prediction
-3. Quantifying the causal effect with statistical confidence intervals
-
-## Key Features
-
-- **Robust Causal Inference**: Determine if interventions truly caused changes in business metrics
-- **Multiple Modeling Approaches**: Leverages both PyMC (Bayesian modeling) and Google's CausalImpact package
-- **Interactive Visualization**: Explore results through an intuitive Streamlit interface
-- **Comprehensive Analysis**: Provides counterfactual predictions, point estimates, and credible intervals
-- **Flexible Input**: Works with various time-series data formats and covariates
-
-## Installation
-
-This project requires **Anaconda/Miniconda** for environment management, particularly due to dependencies needed for PyMC on Windows.
-
-```bash
-# Clone the repository
-git https://github.com/krishna-1230/causal_impact.git
-cd causal-impact-engine
-
-# Create conda environment
-conda env create -f environment.yml
-conda activate causal_impact
-
-# Install Windows-specific dependencies (required for PyMC)
-conda install -c conda-forge m2w64-toolchain
-
-# Install Python dependencies
-pip install -r causal_impact_engine/requirements.txt
+```
+y_t = drift + weekly pattern + beta * covariates_t + level_t + noise_t
+level_t = level_{t-1} + random step          noise_t = phi * noise_{t-1} + innovation
 ```
 
-For detailed installation instructions, see [INSTALL.md](INSTALL.md).
+- **PyMC** (PyMC 5): Bayesian. The trend, weekly pattern, coefficients and level walk are integrated out
+  analytically, `phi` is summed over a grid, and NUTS samples the two noise scales. Parameter uncertainty
+  is in the interval. It is sampled with `nutpie` on `numba`, so no C compiler is needed.
+- **statsmodels** (`UnobservedComponents`): the same structure fitted by maximum likelihood with a Kalman
+  filter. The variances are plugged in as if known, so its interval can be too narrow.
 
-## Quick Start
+The campaign period's sales are never used to fit either model, so they cannot bend the counterfactual.
+The forecast interval for the running total widens with time and accounts for correlation between days.
+The two methods share their assumptions: when they agree, that does not test the assumptions.
 
-### Running the Web Application
+## The assumptions
 
-The easiest way to use the Causal Impact Engine is through its Streamlit interface:
+The answer is only causal if:
 
-#### Windows
+- the campaign did not change any covariate (ad spend and web traffic usually fail this);
+- nothing else that affects sales changed when the campaign started;
+- the pre-campaign pattern would have carried on.
+
+No check can prove these. The app warns when a covariate jumps at the start date, and offers a **placebo
+test**: move the start date earlier, using only pre-campaign data, and confirm no effect appears.
+
+## Run it
+
+Python 3.11.
+
 ```bash
-# Run the provided batch file
-run_causal_impact.bat
+python -m venv venv
+venv\Scripts\activate          # Linux/macOS: source venv/bin/activate
+pip install -r requirements.txt
+streamlit run causal_impact_engine/frontend/app.py
 ```
 
-#### Linux/macOS
-```bash
-# Make the script executable (first time only)
-chmod +x run_causal_impact.sh
+The first PyMC fit compiles the model and takes longer; fits take seconds after that. The app includes two
+synthetic sample datasets (one campaign with a real effect, one redesign with none). Your CSV needs a date
+column, a target column and, optionally, covariates that also cover the campaign period.
 
-# Run the script
-./run_causal_impact.sh
-```
-
-Alternatively, you can run it manually:
-
-```bash
-# Activate the conda environment
-conda activate causal_impact
-
-# Run the Streamlit app
-cd causal_impact_engine
-streamlit run frontend/app.py
-```
-
-### Using the API Programmatically
+From Python:
 
 ```python
-from causal_impact_engine.models.causal_impact_model import CausalImpactModel
-import pandas as pd
+from causal_impact_engine.data.sample_data import SampleData
+from causal_impact_engine.models.model_factory import ModelFactory
 
-# Load your time series data
-data = pd.read_csv('your_data.csv')
-
-# Define pre and post-intervention periods
-pre_period = ['2022-01-01', '2022-02-28']
-post_period = ['2022-03-01', '2022-04-30']
-
-# Initialize and run the model
-model = CausalImpactModel(
-    data=data, 
-    pre_period=pre_period, 
-    post_period=post_period,
-    target_col='sales',
-    date_col='date',
-    covariates=['web_traffic', 'ad_spend']
-)
-
-# Run inference
-impact = model.run_inference()
-
-# Get results
-summary = impact.get_summary()
-print(f"Relative effect: {summary['relative_effect'] * 100:.2f}%")
-print(f"Probability of causal effect: {summary['posterior_probability']:.2f}")
-
-# Visualize results
-fig = model.plot_results()
-fig.savefig('causal_impact_results.png')
+model = ModelFactory.create_model(
+    "pymc",  # or "structural"
+    data=SampleData.get_marketing_campaign_data(),
+    date_col="date",
+    target_col="sales",
+    covariates=["search_interest", "control_region_sales"],
+    pre_period=["2022-01-01", "2022-03-31"],
+    post_period=["2022-04-01", "2022-05-15"],
+).run_inference()
+print(model.get_summary()["headline"])
 ```
 
-## Project Structure
+See also `causal_impact_engine/examples/marketing_campaign_example.py` and
+`causal_impact_engine/notebooks/causal_impact_tutorial.ipynb`.
+
+Every fit is checked. PyMC: r-hat at most 1.01, effective sample size at least 400, no divergences.
+A PyMC fit that fails is re-sampled once with four times the draws. statsmodels: the optimiser converged. A
+check that still fails is shown and the answer becomes "cannot tell". Both
+also warn if pre-campaign errors are still autocorrelated.
+
+## Test it
+
+```bash
+pip install -r requirements-dev.txt
+pytest causal_impact_engine/tests
+```
+
+No network or credentials needed. Includes real PyMC sampling.
+
+## How often is it right?
+
+Measured on **synthetic** campaigns only: 90 days before, 30 days of campaign, one covariate, a known
+effect. No real campaign data was used.
+
+```bash
+python -m causal_impact_engine.validation --sims 400 --workers 3 --methods pymc
+python -m causal_impact_engine.validation --sims 1000 --workers 1 --methods structural
+```
+
+| Scenario | Model | Sims | Bias | 95% coverage | False positives | Detected, 5% lift | Detected, 10% lift | Failed checks |
+|---|---|---|---|---|---|---|---|---|
+| Random walk level, independent noise | PyMC | 400 | +0.3 ± 0.1% | 97.5 ± 0.8% | 2.5% | 66% | 99% | 0 |
+| | statsmodels | 1000 | +0.1 ± 0.1% | **88.6 ± 1.0%** | **11.4%** | 67% | 98% | 1 |
+| Autocorrelated noise, AR(1) 0.6 | PyMC | 400 | +0.6 ± 0.1% | 99.5 ± 0.4% | 0.5% | 46% | 96% | 16 |
+| | statsmodels | 1000 | +0.1 ± 0.1% | 96.4 ± 0.6% | 3.6% | 49% | 92% | 1 |
+| Not the fitted model (slope change, heavy-tailed AR(2)) | PyMC | 400 | +2.1 ± 0.1% | **91.2 ± 1.4%** | **8.8%** | 56% | 93% | 19 |
+| | statsmodels | 1000 | +1.0 ± 0.1% | **91.1 ± 0.9%** | **8.9%** | 45% | 78% | 1 |
+| Campaign also moves the covariate | PyMC | 400 | -2.5 ± 0.1% | **85.0 ± 1.8%** | **15.0%** | 17% | 87% | 0 |
+| | statsmodels | 1000 | -2.7 ± 0.1% | **69.0 ± 1.5%** | **31.0%** | 25% | 85% | 1 |
+
+- **Bias**: mean error of the estimated total effect, as a share of the true total.
+- **Coverage**: how often the 95% interval holds the truth. When the true effect is zero, the false
+  positive rate is 100% minus this.
+- **Detected**: how often the interval lies wholly above zero for a true lift of that size.
+- `+/-` is one Monte Carlo standard error.
+
+What this says:
+
+- **statsmodels intervals are too narrow** when the level wanders: about one campaign in nine that did
+  nothing looks like it had an effect. PyMC is the one to trust there, at the price of being conservative
+  when noise is merely autocorrelated.
+- **A 5% lift is often missed** with 90 days of history: detection is roughly a coin toss to two in three.
+  "The data cannot tell" is a normal answer.
+- **When the data does not match the model, coverage drops** to about 91% and the estimate is biased upward.
+- **A covariate that the campaign moves breaks the estimate**, biasing it downward, and no setting fixes it.
+- A few PyMC fits (up to 5% of a scenario) still fail a convergence check after the longer run; those are
+  answered "cannot tell". The table counts their intervals as they are.
+
+## Known limits
+
+- One series, one campaign, additive effect. No yearly seasonality, holidays or multiplicative effects.
+- Weekly seasonality is assumed for daily data and none for coarser data.
+- Covariate effects are linear and constant.
+- A level shift or promotion near the start date that you did not model will be credited to the campaign.
+- The relative effect divides by the expected total as a fixed number, so its interval ignores that
+  denominator's uncertainty.
+- The `causalimpact` package is not used: version 0.2.6 fails on current pandas
+  (`is_datetime_or_timedelta_dtype`). The approach follows Brodersen et al. (2015), *Inferring causal
+  impact using Bayesian structural time-series models*, but is not a reimplementation of Google's package
+  (no spike-and-slab covariate selection).
+
+## Layout
 
 ```
 causal_impact_engine/
-├── data/               # Sample datasets and data loaders
-│   ├── data_generator.py  # Synthetic data generation
-│   ├── data_loader.py     # Data loading utilities
-│   └── sample_data.py     # Pre-built sample datasets
-├── models/             # Causal inference models
-│   ├── base_model.py      # Abstract base class
-│   ├── causal_impact_model.py  # Google CausalImpact implementation
-│   ├── model_factory.py   # Factory pattern for model creation
-│   └── pymc_model.py      # PyMC-based implementation
-├── utils/              # Helper functions and utilities
-│   ├── metrics.py         # Evaluation metrics
-│   ├── reporting.py       # Report generation
-│   └── visualization.py   # Plotting functions
-├── frontend/           # Streamlit web application
-│   └── app.py            # Main Streamlit interface
-├── tests/              # Unit and integration tests
-├── notebooks/          # Jupyter notebooks for exploration
-├── requirements.txt    # Project dependencies
-└── README.md           # Project documentation
+  data/         loading, validation, synthetic data
+  models/       shared split, verdict and placebo; the two models
+  utils/        report text and Plotly charts
+  frontend/     Streamlit app
+  validation.py simulation study
+  tests/
 ```
-
-## Examples
-
-The `examples/` directory contains ready-to-use examples:
-
-- **Marketing Campaign Analysis**: Measure the impact of a marketing campaign on sales
-- **Website Redesign Evaluation**: Assess how a website redesign affected conversion rates
-
-## Requirements
-
-- Python 3.8+
-- Anaconda/Miniconda
-- Dependencies listed in `requirements.txt`
 
 ## License
 
 MIT
-
-## Citation
-
-If you use this tool in your research, please cite:
-```
-@software{causal_impact_engine,
-  author = {Your Name},
-  title = {Causal Impact Engine: Marketing Attribution Simulator},
-  year = {2023},
-  url = {https://github.com/yourusername/causal-impact-engine}
-}
-```

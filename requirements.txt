@@ -1,0 +1,12 @@
+# Python 3.11. No C compiler is needed: PyMC models are sampled with nutpie on numba.
+numpy>=2.0,<2.4
+pandas>=2.2,<3
+scipy>=1.13,<2
+statsmodels>=0.14.4,<0.16
+pymc>=5.20,<6
+pytensor>=2.28,<3
+nutpie>=0.14,<0.17
+numba>=0.61,<0.69
+arviz>=0.20,<1
+plotly>=5.20
+streamlit>=1.50,<2

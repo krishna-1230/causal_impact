@@ -1,9 +1,10 @@
 """
-Data generator for creating synthetic time series data with causal effects.
+Synthetic time series with a known causal effect. Nothing here is real data.
 """
+from typing import List, Optional
+
 import numpy as np
 import pandas as pd
-from typing import Dict, List, Optional, Tuple, Union
 
 
 class DataGenerator:
@@ -49,7 +50,7 @@ class DataGenerator:
         
         # Ensure we have the right number of covariate effects
         if len(covariate_effects) < covariates_count:
-            covariate_effects.extend([0.0] * (covariates_count - len(covariate_effects)))
+            covariate_effects = covariate_effects + [0.0] * (covariates_count - len(covariate_effects))
         elif len(covariate_effects) > covariates_count:
             covariate_effects = covariate_effects[:covariates_count]
         
@@ -118,110 +119,45 @@ class DataGenerator:
     @staticmethod
     def generate_marketing_campaign_data(
         start_date: str = "2022-01-01",
-        end_date: str = "2022-06-30",
+        end_date: str = "2022-05-15",
         campaign_date: str = "2022-04-01",
         campaign_effect: float = 0.15,
         baseline_sales: float = 1000,
-        weekly_seasonality: bool = True,
-        monthly_trend: float = 0.05,
         random_seed: Optional[int] = None,
     ) -> pd.DataFrame:
         """
-        Generate synthetic marketing campaign data with a causal effect on sales.
-        
-        Args:
-            start_date: Start date of the data
-            end_date: End date of the data
-            campaign_date: Date when the marketing campaign started
-            campaign_effect: Effect size of the campaign as proportion of baseline sales
-            baseline_sales: Baseline daily sales
-            weekly_seasonality: Whether to include weekly seasonality
-            monthly_trend: Monthly trend in sales as proportion
-            random_seed: Random seed for reproducibility
-            
-        Returns:
-            DataFrame with synthetic marketing campaign data
+        Synthetic daily sales with a campaign that adds campaign_effect * baseline_sales.
+
+        search_interest and control_region_sales follow market demand and are
+        not touched by the campaign, so they are valid covariates. web_traffic
+        and ad_spend are moved by the campaign and are included to show what a
+        covariate must not look like.
         """
-        if random_seed is not None:
-            np.random.seed(random_seed)
-        
-        # Generate date range
-        date_range = pd.date_range(start=start_date, end=end_date)
-        n_days = len(date_range)
-        
-        # Generate campaign indicator
-        campaign_date_dt = pd.to_datetime(campaign_date)
-        campaign = np.zeros(n_days)
-        campaign[date_range >= campaign_date_dt] = 1
-        
-        # Generate trend component (monthly)
-        days_since_start = np.arange(n_days)
-        monthly_trend_daily = monthly_trend / 30
-        trend_component = baseline_sales * (1 + monthly_trend_daily * days_since_start)
-        
-        # Generate seasonal component (weekly)
-        if weekly_seasonality:
-            days_of_week = np.array([d.dayofweek for d in date_range])
-            # Weekend effect
-            weekend_effect = np.zeros(n_days)
-            weekend_effect[days_of_week >= 5] = 0.2  # 20% increase on weekends
-            
-            # Day of week effect
-            dow_effect = np.zeros(n_days)
-            dow_effect[days_of_week == 0] = -0.1  # Monday: -10%
-            dow_effect[days_of_week == 1] = -0.05  # Tuesday: -5%
-            dow_effect[days_of_week == 2] = 0.0  # Wednesday: 0%
-            dow_effect[days_of_week == 3] = 0.05  # Thursday: +5%
-            dow_effect[days_of_week == 4] = 0.1  # Friday: +10%
-            dow_effect[days_of_week == 5] = 0.2  # Saturday: +20%
-            dow_effect[days_of_week == 6] = 0.15  # Sunday: +15%
-            
-            seasonal_component = baseline_sales * dow_effect
-        else:
-            seasonal_component = np.zeros(n_days)
-        
-        # Generate web traffic as a covariate
-        web_traffic = np.zeros(n_days)
-        web_traffic[0] = baseline_sales * 0.1 * np.random.normal(1, 0.1)
-        for t in range(1, n_days):
-            web_traffic[t] = 0.8 * web_traffic[t-1] + 0.2 * baseline_sales * 0.1 * np.random.normal(1, 0.1)
-            
-        # Add campaign effect to web traffic
-        web_traffic_campaign_effect = 0.3  # 30% increase in web traffic due to campaign
-        web_traffic = web_traffic * (1 + web_traffic_campaign_effect * campaign)
-        
-        # Generate advertising spend as another covariate
-        ad_spend = np.zeros(n_days)
-        # Base ad spend
-        ad_spend = baseline_sales * 0.05 * np.ones(n_days)
-        # Add campaign boost
-        ad_spend = ad_spend * (1 + 2 * campaign)  # 3x ad spend during campaign
-        # Add some noise
-        ad_spend = ad_spend * np.random.normal(1, 0.1, n_days)
-        
-        # Campaign effect on sales
-        campaign_effect_component = baseline_sales * campaign_effect * campaign
-        
-        # Web traffic effect on sales (elasticity of 0.2)
-        web_traffic_effect = 0.2 * web_traffic
-        
-        # Ad spend effect on sales (elasticity of 0.1)
-        ad_spend_effect = 0.1 * ad_spend
-        
-        # Generate final sales
-        sales = trend_component + seasonal_component + campaign_effect_component + web_traffic_effect + ad_spend_effect
-        
-        # Add noise (5% of baseline)
-        noise = np.random.normal(0, 0.05 * baseline_sales, n_days)
-        sales = sales + noise
-        
-        # Create DataFrame
-        data = pd.DataFrame({
-            "date": date_range,
+        rng = np.random.default_rng(random_seed)
+        dates = pd.date_range(start=start_date, end=end_date)
+        n = len(dates)
+        campaign = (dates >= pd.to_datetime(campaign_date)).astype(float)
+
+        demand = np.zeros(n)
+        for t in range(1, n):
+            demand[t] = 0.85 * demand[t - 1] + rng.normal(0, 0.5)
+        search_interest = 50 + 6 * demand + rng.normal(0, 2, n)
+        control_region_sales = baseline_sales * (0.8 + 0.05 * demand) + rng.normal(0, 15, n)
+
+        weekday = np.array([-0.10, -0.05, 0.0, 0.05, 0.10, 0.20, 0.15])[dates.dayofweek]
+        trend = 0.0015 * np.arange(n)
+        sales = baseline_sales * (1 + trend + weekday + 0.05 * demand + campaign_effect * campaign)
+        sales += rng.normal(0, 0.03 * baseline_sales, n)
+
+        web_traffic = (100 + 5 * demand + rng.normal(0, 3, n)) * (1 + 0.3 * campaign)
+        ad_spend = 50 * (1 + 2 * campaign) * rng.normal(1, 0.1, n)
+
+        return pd.DataFrame({
+            "date": dates,
             "sales": sales,
+            "search_interest": search_interest,
+            "control_region_sales": control_region_sales,
             "web_traffic": web_traffic,
             "ad_spend": ad_spend,
-            "campaign": campaign
+            "campaign": campaign.astype(int),
         })
-        
-        return data 

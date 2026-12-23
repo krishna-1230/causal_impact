@@ -1,202 +1,106 @@
 """
-Data loader for loading and preprocessing real-world data.
-"""
-import os
-from typing import Dict, List, Optional, Tuple, Union
+Loading and validating a time series before it reaches a model.
 
+Every problem raises DataError with a sentence the user can act on, so the app
+never has to show a traceback for a bad file.
+"""
+from typing import List, Optional
+
+import numpy as np
 import pandas as pd
 
+MIN_PRE_OBSERVATIONS = 28
 
-class DataLoader:
-    """Load and preprocess real-world data for causal impact analysis."""
-    
-    @staticmethod
-    def load_csv(
-        file_path: str,
-        date_col: str = "date",
-        date_format: Optional[str] = None,
-        target_col: Optional[str] = None,
-        covariates: Optional[List[str]] = None,
-    ) -> pd.DataFrame:
-        """
-        Load data from a CSV file.
-        
-        Args:
-            file_path: Path to the CSV file
-            date_col: Name of the date column
-            date_format: Format of the date column (if None, infer)
-            target_col: Name of the target column
-            covariates: List of covariate columns to include
-            
-        Returns:
-            DataFrame with loaded data
-        """
-        # Check if file exists
-        if not os.path.exists(file_path):
-            raise FileNotFoundError(f"File not found: {file_path}")
-            
-        # Load data
-        data = pd.read_csv(file_path)
-        
-        # Convert date column to datetime
-        try:
-            data[date_col] = pd.to_datetime(data[date_col], format=date_format)
-        except Exception as e:
-            raise ValueError(f"Could not convert {date_col} to datetime: {e}")
-            
-        # Sort by date
-        data = data.sort_values(by=date_col)
-        
-        # Select columns if specified
-        if target_col is not None and covariates is not None:
-            cols_to_keep = [date_col, target_col] + covariates
-            data = data[cols_to_keep]
-        elif target_col is not None:
-            cols_to_keep = [date_col, target_col]
-            data = data[cols_to_keep]
-            
-        return data
-    
-    @staticmethod
-    def preprocess(
-        data: pd.DataFrame,
-        date_col: str = "date",
-        target_col: str = "y",
-        covariates: Optional[List[str]] = None,
-        resample_freq: Optional[str] = None,
-        fill_method: str = "ffill",
-        normalize: bool = False,
-    ) -> pd.DataFrame:
-        """
-        Preprocess data for causal impact analysis.
-        
-        Args:
-            data: DataFrame with time series data
-            date_col: Name of the date column
-            target_col: Name of the target column
-            covariates: List of covariate columns
-            resample_freq: Frequency to resample data to (e.g., 'D', 'W', 'M')
-            fill_method: Method to fill missing values ('ffill', 'bfill', 'linear', 'mean')
-            normalize: Whether to normalize the data
-            
-        Returns:
-            Preprocessed DataFrame
-        """
-        # Make a copy to avoid modifying the original
-        df = data.copy()
-        
-        # Ensure date column is datetime
-        df[date_col] = pd.to_datetime(df[date_col])
-        
-        # Set date as index for resampling
-        df = df.set_index(date_col)
-        
-        # Resample if requested
-        if resample_freq is not None:
-            # Define columns to aggregate
-            agg_dict = {}
-            agg_dict[target_col] = 'mean'
-            
-            if covariates is not None:
-                for cov in covariates:
-                    agg_dict[cov] = 'mean'
-                    
-            # Resample and aggregate
-            df = df.resample(resample_freq).agg(agg_dict)
-        
-        # Handle missing values
-        if fill_method == 'ffill':
-            df = df.fillna(method='ffill')
-            df = df.fillna(method='bfill')  # In case there are NaNs at the beginning
-        elif fill_method == 'bfill':
-            df = df.fillna(method='bfill')
-            df = df.fillna(method='ffill')  # In case there are NaNs at the end
-        elif fill_method == 'linear':
-            df = df.interpolate(method='linear')
-        elif fill_method == 'mean':
-            df = df.fillna(df.mean())
+
+class DataError(ValueError):
+    """The input data or settings cannot support an analysis."""
+
+
+def load_csv(source) -> pd.DataFrame:
+    """Read a CSV path or file-like object."""
+    try:
+        data = pd.read_csv(source)
+    except FileNotFoundError:
+        raise DataError(f"File not found: {source}")
+    except (pd.errors.EmptyDataError, pd.errors.ParserError, UnicodeDecodeError) as error:
+        raise DataError(f"Could not read this as a CSV file: {error}")
+    if data.empty:
+        raise DataError("The file has a header but no rows.")
+    return data
+
+
+def prepare_series(
+    data: pd.DataFrame,
+    date_col: str,
+    target_col: str,
+    covariates: Optional[List[str]] = None,
+) -> pd.DataFrame:
+    """
+    Return the target and covariates indexed by date, sorted and checked.
+
+    The models treat consecutive rows as one step apart, so gaps and duplicate
+    dates are rejected rather than silently filled.
+    """
+    covariates = list(covariates or [])
+    columns = [date_col, target_col] + covariates
+    if len(set(columns)) != len(columns):
+        raise DataError("The date, target and covariate columns must all be different.")
+    missing = [c for c in columns if c not in data.columns]
+    if missing:
+        raise DataError(f"Column(s) not found in the data: {', '.join(map(str, missing))}")
+    if len(data) == 0:
+        raise DataError("The data has no rows.")
+
+    # A numeric column would be read as nanoseconds since 1970.
+    if pd.api.types.is_numeric_dtype(data[date_col]):
+        raise DataError(f"Column '{date_col}' holds numbers, not dates. Use dates like 2024-03-31.")
+    try:
+        dates = pd.to_datetime(data[date_col], format="mixed" if data[date_col].dtype == object else None)
+    except (ValueError, TypeError) as error:
+        raise DataError(f"Column '{date_col}' has values that are not dates: {error}")
+    if dates.isna().any():
+        raise DataError(f"Column '{date_col}' has {int(dates.isna().sum())} empty date(s).")
+
+    frame = data[[target_col] + covariates].copy()
+    frame.index = pd.DatetimeIndex(dates, name="date")
+    frame = frame.sort_index()
+
+    duplicated = frame.index[frame.index.duplicated()]
+    if len(duplicated):
+        raise DataError(
+            f"Dates must be unique; {duplicated[0].date()} appears more than once. "
+            "Aggregate to one row per date first."
+        )
+    if len(frame) > 2:
+        steps = frame.index.to_series().diff().dropna()
+        usual = steps.mode().iloc[0]
+        # Calendar months differ in length, so compare those by month number.
+        if usual >= pd.Timedelta(days=28):
+            months = frame.index.year * 12 + frame.index.month
+            uneven = np.flatnonzero(np.diff(months) != np.diff(months).min())
         else:
-            raise ValueError(f"Unsupported fill method: {fill_method}")
-            
-        # Normalize if requested
-        if normalize:
-            # Normalize target
-            df[target_col] = (df[target_col] - df[target_col].mean()) / df[target_col].std()
-            
-            # Normalize covariates
-            if covariates is not None:
-                for cov in covariates:
-                    df[cov] = (df[cov] - df[cov].mean()) / df[cov].std()
-        
-        # Reset index to get date as a column again
-        df = df.reset_index()
-        
-        return df
-    
-    @staticmethod
-    def add_time_features(
-        data: pd.DataFrame,
-        date_col: str = "date",
-        add_day_of_week: bool = True,
-        add_month: bool = True,
-        add_quarter: bool = True,
-        add_year: bool = True,
-        add_holiday: bool = False,
-        country: str = "US",
-    ) -> pd.DataFrame:
-        """
-        Add time-based features to the data.
-        
-        Args:
-            data: DataFrame with time series data
-            date_col: Name of the date column
-            add_day_of_week: Whether to add day of week feature
-            add_month: Whether to add month feature
-            add_quarter: Whether to add quarter feature
-            add_year: Whether to add year feature
-            add_holiday: Whether to add holiday indicators
-            country: Country for holidays (if add_holiday is True)
-            
-        Returns:
-            DataFrame with added time features
-        """
-        df = data.copy()
-        
-        # Ensure date column is datetime
-        df[date_col] = pd.to_datetime(df[date_col])
-        
-        # Add day of week
-        if add_day_of_week:
-            df["day_of_week"] = df[date_col].dt.dayofweek
-            df["is_weekend"] = df["day_of_week"].isin([5, 6]).astype(int)
-            
-        # Add month
-        if add_month:
-            df["month"] = df[date_col].dt.month
-            
-        # Add quarter
-        if add_quarter:
-            df["quarter"] = df[date_col].dt.quarter
-            
-        # Add year
-        if add_year:
-            df["year"] = df[date_col].dt.year
-            
-        # Add holidays
-        if add_holiday:
-            try:
-                from holidays import country_holidays
-                
-                # Get holidays for the specified country
-                start_year = df[date_col].min().year
-                end_year = df[date_col].max().year
-                holidays_dict = country_holidays(country, years=range(start_year, end_year + 1))
-                
-                # Create holiday indicator
-                df["is_holiday"] = df[date_col].isin(holidays_dict).astype(int)
-                
-            except ImportError:
-                print("Warning: holidays package not installed. Skipping holiday features.")
-                print("Install with: pip install holidays")
-        
-        return df 
+            uneven = np.flatnonzero(steps.to_numpy() != usual.to_timedelta64())
+        if len(uneven):
+            before, after = frame.index[uneven[0]], frame.index[uneven[0] + 1]
+            raise DataError(
+                f"The dates are not evenly spaced: there is a gap between {before.date()} and "
+                f"{after.date()}. Fill in the missing rows before running the analysis."
+            )
+
+    for column in frame.columns:
+        numeric = pd.to_numeric(frame[column], errors="coerce")
+        bad = ~np.isfinite(numeric.to_numpy(dtype=float))
+        if bad.any():
+            raise DataError(
+                f"Column '{column}' has {int(bad.sum())} missing or non-numeric value(s), "
+                f"the first on {frame.index[bad][0].date()}."
+            )
+        frame[column] = numeric.astype(float)
+    return frame
+
+
+def seasonal_period(index: pd.DatetimeIndex) -> Optional[int]:
+    """Weekly seasonality for daily data, none for anything coarser."""
+    if len(index) > 1 and np.median(np.diff(index.values)) == np.timedelta64(1, "D"):
+        return 7
+    return None
